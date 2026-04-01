@@ -6,11 +6,13 @@ This project implements a multi-service travel booking system using the **Saga O
 
 If any step in the booking process fails (or times out), the orchestrator automatically triggers **compensating transactions** to roll back all previously completed steps — ensuring the system stays in a consistent state without distributed locks (No Two-Phase Commit needed).
 
+*All services in this project are built using **Node.js** and **Express.js**.*
+
 ---
 
-## Architecture
+## Architecture & Flow
 
-```
+```text
 Client
   │
   ▼
@@ -22,6 +24,17 @@ Orchestrator (port 3000)   ←── PostgreSQL (state + audit log)
   └── Payment Service (port 3004)
 ```
 
+### Execution Sequence
+
+1. **`RESERVE_FLIGHT`**: Orchestrator calls Flight Service. On success, logs state.
+2. **`RESERVE_HOTEL`**: Orchestrator calls Hotel Service. On success, logs state.
+3. **`RESERVE_CAR`**: Orchestrator calls Car Service. On success, logs state.
+4. **`PROCESS_PAYMENT`**: Orchestrator calls Payment Service. On success, logs state.
+
+If any of these steps fail or timeout, the orchestrator begins a **Reverse Compensation**:
+- *Failed at Payment?* → Logs fail, triggers `CANCEL_CAR` → `CANCEL_HOTEL` → `CANCEL_FLIGHT`.
+- *Failed at Car?* → Logs fail, triggers `CANCEL_HOTEL` → `CANCEL_FLIGHT`.
+
 ### Services
 
 | Service | Port | Responsibility |
@@ -32,6 +45,40 @@ Orchestrator (port 3000)   ←── PostgreSQL (state + audit log)
 | **Car Service** | 3003 | Manages car rentals |
 | **Payment Service** | 3004 | Processes payments and refunds |
 | **PostgreSQL** | 5432 | Stores saga state & immutable audit logs |
+
+---
+
+## Idempotency & Recovery
+
+- **Idempotency**: The participant services and orchestrator operations are designed to be idempotent. Calling a compensation endpoint (e.g., `DELETE /reservations/:id` or `POST /refunds`) safely handles potential network retries without unintended side effects by acting on unique UUIDs (`paymentId`, `reservationId`).
+- **Resilience & Orchestrator Restart**: The orchestrator relies on the centralized PostgreSQL database to persist state incrementally. Using the `sagas` and `saga_logs` tables, the orchestrator tracks what step it last successfully completed. If the orchestrator crashes in the middle of a saga, the database maintains the last known system state, enabling recovery agents to resume incomplete sagas or compensate stuck transactions where they left off.
+
+---
+
+## Database Schema
+
+The system state and execution audits are persisted centrally in PostgreSQL via `db/init.sql`.
+
+```sql
+CREATE TABLE sagas (
+    saga_id UUID PRIMARY KEY,
+    status VARCHAR(255) NOT NULL,
+    current_step VARCHAR(255) NOT NULL,
+    request_data JSONB NULL,
+    result_data JSONB NULL,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE saga_logs (
+    log_id SERIAL PRIMARY KEY,
+    saga_id UUID NOT NULL REFERENCES sagas(saga_id),
+    step_name VARCHAR(255) NOT NULL,
+    status VARCHAR(255) NOT NULL,
+    details TEXT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+```
 
 ---
 
@@ -82,7 +129,7 @@ docker-compose down -v
 
 ---
 
-## API Endpoints
+## API Endpoints: Orchestrator
 
 ### `POST /bookings`
 Initiates a new booking saga (flight → hotel → car → payment).
@@ -132,6 +179,33 @@ Returns the full chronological audit log of every step in the saga.
 
 ---
 
+## API Endpoints: Participant Services
+
+The participant microservices interact cleanly through standard REST operations.
+
+### Flight, Hotel, & Car Services
+
+**Create Reservation:**
+- `POST /reservations`
+- Response: `201 Created` with `{ "reservationId": "uuid" }`
+
+**Cancel Reservation (Compensation):**
+- `DELETE /reservations/:id`
+- Response: `204 No Content`
+
+### Payment Service
+
+**Process Payment:**
+- `POST /payments`
+- Response: `201 Created` with `{ "paymentId": "uuid" }`
+
+**Process Refund (Compensation):**
+- `POST /refunds`
+- Body: `{ "paymentId": "uuid" }`
+- Response: `201 Created`
+
+---
+
 ## Test Scenarios
 
 ### 1. Happy Path — Successful Booking
@@ -168,7 +242,7 @@ curl http://localhost:3000/sagas/<sagaId>/log
 
 ### 3. Simulated Timeout & Compensation
 
-Instructs the Payment service to delay 35 seconds. The 30-second Axios timeout fires and rolls back flight, hotel, and car reservations.
+Instructs the Payment service to delay 35 seconds. The Orchestrator Axios HTTP client timeout is explicitly set to `30s`. The 30-second timeout fires, gracefully timing out the call, and forcing the Orchestrator to roll back flight, hotel, and car reservations.
 
 ```bash
 curl -X POST http://localhost:3000/bookings \
